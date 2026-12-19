@@ -300,12 +300,22 @@ function confirmCheckIn() {
 
     fetch(SCRIPT_URL, {
         method: "POST",
-        body: JSON.stringify({ updates: updates })
+        body: JSON.stringify({
+            scanned_id: currentScannedId,
+            updates: updates
+        })
     })
     .then(response => response.json())
     .then(data => {
         if (data.status === "success_updated") {
             lastRenderKey = "";
+            if (data.group && Array.isArray(data.group.members)) {
+                currentGroupInfo = data.group;
+                cachedMembers = data.group.members.map(m => ({ ...m }));
+                renderMembersList();
+            } else if (currentScannedId) {
+                fetchDataFromSheet(currentScannedId);
+            }
             btnConfirm.classList.add('hidden');
             showSavedReceipt(data.updated_count ?? updates.length);
         } else {
