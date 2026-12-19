@@ -1,24 +1,46 @@
 import './style.css';
 import { Html5Qrcode } from 'html5-qrcode';
 
-// Mengambil URL Apps Script dari .env.local atau Dashboard Vercel
 const SCRIPT_URL = import.meta.env.VITE_SCRIPT_URL;
 const PALETTE = ["#e21b3c", "#1368ce", "#d89e00", "#26890c", "#864cbf", "#0aa3a3"];
+
+// Ibadah Natal: 25 Desember 2026
+// Sesi 2 mulai 09:30 -> siapa saja yang hadir sebelum jam mulai Sesi 2 (< 09:30) masuk Sesi 1.
+// =========================================================================
+// PENGATURAN CEPAT HARI H (BISA DIUBAH SENDIRI TANPA UBAH LOGIKA LAIN)
+// Format SESI2_START_TIME: "HH:MM" (24 jam, contoh "09:00" atau "09:30")
+// Peserta yang check-in SEBELUM jam ini (< SESI2_START_TIME) masuk Sesi 1,
+// sedangkan yang check-in MULAI jam ini (>= SESI2_START_TIME) masuk Sesi 2.
+// =========================================================================
+const EVENT_DATE = "2026-12-25";
+const SESI2_START_TIME = "09:00";
+
+function parseTimeToMinutes_(hhmm) {
+    const match = String(hhmm || "").trim().match(/^(\d{1,2}):(\d{2})$/);
+    if (!match) return 9 * 60 + 30;
+    const h = Math.min(23, Math.max(0, parseInt(match[1], 10)));
+    const m = Math.min(59, Math.max(0, parseInt(match[2], 10)));
+    return h * 60 + m;
+}
+
+const SESI2_START_MINUTES = parseTimeToMinutes_(SESI2_START_TIME);
 
 let html5QrCode = null;
 let scannerRunning = false;
 let handlingScan = false;
 let currentScannedId = "";
+let currentGroupInfo = null;
 let cachedMembers = [];
 
 let attendeesData = [];
+let activeSessionFilter = "all";
 let lastRenderKey = "";
 let pollTimer = null;
 
-// Expose fungsi ke scope window agar onclick="..." di HTML statis bisa membacanya
 window.showScreen = showScreen;
 window.resetScanner = resetScanner;
 window.confirmCheckIn = confirmCheckIn;
+window.setSessionFilter = setSessionFilter;
 window.renderAttendees = renderAttendees;
 
 // ================= NAVIGASI =================
@@ -42,6 +64,9 @@ function showScreen(name) {
 
 function resetResult() {
     document.getElementById('result-container').classList.add('hidden');
+    document.getElementById('saved-receipt').classList.add('hidden');
+    document.getElementById('receipt-checklist').innerHTML = "";
+    currentGroupInfo = null;
     cachedMembers = [];
 }
 
@@ -55,29 +80,23 @@ function startScanner() {
 
     const cameraSelect = document.getElementById("camera-select");
 
-    // Ambil semua daftar kamera yang tersedia di HP/Laptop
     Html5Qrcode.getCameras().then(devices => {
         if (devices && devices.length) {
-            // Populate opsi ke dropdown <select>
             cameraSelect.innerHTML = "";
             devices.forEach((device, index) => {
                 const option = document.createElement("option");
                 option.value = device.id;
-                // Berikan label yang jelas (misal: Kamera Depan / Kamera Belakang)
                 option.text = device.label || `Kamera ${index + 1}`;
                 cameraSelect.appendChild(option);
             });
 
-            // Tampilkan dropdown jika kamera lebih dari 1
             cameraSelect.style.display = devices.length > 1 ? "block" : "none";
 
-            // Pilih kamera yang sedang aktif (default: kamera belakang / device terakhir)
             if (!currentCameraId) {
                 currentCameraId = devices[devices.length - 1].id;
             }
             cameraSelect.value = currentCameraId;
 
-            // Jalankan scanner dengan kamera yang dipilih
             html5QrCode.start(
                 currentCameraId,
                 { fps: 10, qrbox: { width: 220, height: 220 } },
@@ -89,16 +108,14 @@ function startScanner() {
                 console.error("Gagal start kamera:", err);
             });
 
-            // Event saat pengguna mengganti pilihan kamera di dropdown
             cameraSelect.onchange = async () => {
                 if (scannerRunning) {
                     await html5QrCode.stop();
                     scannerRunning = false;
                 }
                 currentCameraId = cameraSelect.value;
-                startScanner(); // Restart scanner dengan kamera baru
+                startScanner();
             };
-
         } else {
             fallbackStartCamera();
         }
@@ -108,7 +125,6 @@ function startScanner() {
     });
 }
 
-// Fungsi cadangan jika pemilihan deviceId spesifik gagal
 function fallbackStartCamera() {
     html5QrCode.start(
         { facingMode: "environment" },
@@ -119,7 +135,7 @@ function fallbackStartCamera() {
         scannerRunning = true;
     }).catch(err => {
         console.error("Gagal total membuka kamera:", err);
-        alert("Gagal membuka kamera. Pastikan izin kamera sudah diberikan atau coba gunakan koneksi HTTPS / Localhost yang valid.");
+        alert("Gagal membuka kamera. Pastikan izin kamera sudah diberikan atau gunakan HTTPS / Localhost.");
     });
 }
 
@@ -137,6 +153,7 @@ function onScanSuccess(decodedText) {
     stopScanner().then(() => {
         currentScannedId = decodedText;
         document.getElementById('scanned-id').innerText = decodedText;
+        document.getElementById('saved-receipt').classList.add('hidden');
         document.getElementById('result-container').classList.remove('hidden');
         fetchDataFromSheet(decodedText);
     });
@@ -153,19 +170,43 @@ function resetScanner() {
 function fetchDataFromSheet(id) {
     const container = document.getElementById('members-list-container');
     const btnConfirm = document.getElementById('btn-confirm');
+    const pillEl = document.getElementById('group-sesi-pill');
+    const metaEl = document.getElementById('group-meta');
 
-    container.innerHTML = "<p style='font-size:13px; color:var(--text-muted); text-align:center; padding: 10px;'>Memeriksa database rombongan...</p>";
+    container.innerHTML = "<p style='font-size:13px; color:var(--text-muted); text-align:center; padding: 10px;'>Memeriksa data rombongan...</p>";
     btnConfirm.classList.add('hidden');
+    pillEl.classList.add('hidden');
+    metaEl.classList.add('hidden');
 
     fetch(`${SCRIPT_URL}?id=${encodeURIComponent(id)}`)
         .then(response => response.json())
         .then(data => {
-            if (data.status === "success" && data.members) {
-                cachedMembers = data.members;
+            if (data.status === "success" && Array.isArray(data.members)) {
+                currentGroupInfo = data;
+                cachedMembers = data.members.map(m => ({ ...m }));
+
+                if (data.sesi) {
+                    pillEl.textContent = data.sesi.includes("2") ? "Sesi 2" : "Sesi 1";
+                    pillEl.classList.remove('hidden');
+                }
+
+                const metaParts = [];
+                if (data.email) metaParts.push(data.email);
+                if (data.total_orang) metaParts.push(`${data.total_orang} orang`);
+                if (Array.isArray(data.all_group_ids) && data.all_group_ids.length > 1) {
+                    metaParts.push(`${data.all_group_ids.length} Group ID`);
+                }
+                if (metaParts.length > 0) {
+                    metaEl.textContent = metaParts.join(" • ");
+                    metaEl.classList.remove('hidden');
+                }
+
                 renderMembersList();
+                btnConfirm.disabled = false;
+                btnConfirm.innerText = "Simpan Perubahan Kehadiran";
                 btnConfirm.classList.remove('hidden');
             } else {
-                container.innerHTML = "<p style='font-size:13px; color:var(--danger); text-align:center;'>Rombongan / ID Tidak Ditemukan</p>";
+                container.innerHTML = "<p style='font-size:13px; color:var(--crimson); text-align:center; font-weight:600;'>Rombongan / ID Tidak Ditemukan</p>";
             }
         })
         .catch(err => {
@@ -173,6 +214,13 @@ function fetchDataFromSheet(id) {
             alert("Gagal terhubung ke server Google Sheet.");
             resetScanner();
         });
+}
+
+function updateSelectedCounter() {
+    const counterEl = document.getElementById('selected-count');
+    if (!counterEl) return;
+    const hadirCount = cachedMembers.filter(m => m.checkin_status === "Hadir").length;
+    counterEl.textContent = `${hadirCount}/${cachedMembers.length} hadir`;
 }
 
 function renderMembersList() {
@@ -192,7 +240,7 @@ function renderMembersList() {
         const isHadir = (member.checkin_status === "Hadir");
         toggleBtn.className = `status-toggle-btn ${isHadir ? 'hadir' : 'belum'}`;
         toggleBtn.innerText = isHadir ? "Hadir" : "Belum Hadir";
-        
+
         toggleBtn.onclick = () => {
             cachedMembers[index].checkin_status = (cachedMembers[index].checkin_status === "Hadir") ? "Belum" : "Hadir";
             renderMembersList();
@@ -202,17 +250,53 @@ function renderMembersList() {
         row.appendChild(toggleBtn);
         container.appendChild(row);
     });
+
+    updateSelectedCounter();
+}
+
+function showSavedReceipt(updatesCount) {
+    const receiptCard = document.getElementById('saved-receipt');
+    const timeEl = document.getElementById('receipt-time');
+    const listEl = document.getElementById('receipt-checklist');
+
+    const now = new Date();
+    const jamStr = now.toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const inferredSesi = (now.getHours() * 60 + now.getMinutes()) < SESI2_START_MINUTES ? "Sesi 1" : "Sesi 2";
+    const hadirCount = cachedMembers.filter(m => m.checkin_status === "Hadir").length;
+
+    timeEl.textContent = `${hadirCount} hadir • Dicatat ${jamStr} (${inferredSesi}) • ${updatesCount} baris diupdate`;
+    listEl.innerHTML = "";
+
+    cachedMembers.forEach(m => {
+        const isHadir = m.checkin_status === "Hadir";
+        const li = document.createElement('li');
+        li.className = `receipt-item ${isHadir ? 'is-hadir' : 'is-belum'}`;
+
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = m.nama;
+
+        const markSpan = document.createElement('span');
+        markSpan.className = 'receipt-mark';
+        markSpan.textContent = isHadir ? "☑ Hadir" : "☐ Belum";
+
+        li.append(nameSpan, markSpan);
+        listEl.appendChild(li);
+    });
+
+    receiptCard.classList.remove('hidden');
 }
 
 function confirmCheckIn() {
     const btnConfirm = document.getElementById('btn-confirm');
-    btnConfirm.innerText = "Menyimpan Perubahan...";
+    btnConfirm.innerText = "Menyimpan...";
     btnConfirm.disabled = true;
 
-    const updates = cachedMembers.map(m => ({
-        row: m.row_index,
-        status: m.checkin_status
-    }));
+    const updates = cachedMembers
+        .filter(m => m.row_index)
+        .map(m => ({
+            row: m.row_index,
+            status: m.checkin_status
+        }));
 
     fetch(SCRIPT_URL, {
         method: "POST",
@@ -221,14 +305,14 @@ function confirmCheckIn() {
     .then(response => response.json())
     .then(data => {
         if (data.status === "success_updated") {
-            alert("Status kehadiran rombongan berhasil diperbarui!");
             lastRenderKey = "";
-            resetScanner();
+            btnConfirm.classList.add('hidden');
+            showSavedReceipt(data.updated_count ?? updates.length);
         } else {
             alert("Gagal memperbarui status.");
+            btnConfirm.innerText = "Simpan Perubahan Kehadiran";
+            btnConfirm.disabled = false;
         }
-        btnConfirm.innerText = "Simpan Perubahan Kehadiran";
-        btnConfirm.disabled = false;
     })
     .catch(err => {
         console.error(err);
@@ -238,13 +322,73 @@ function confirmCheckIn() {
     });
 }
 
-// ================= DAFTAR HADIR =================
+// ================= DAFTAR HADIR & LOGIKA SESI (25 DES 2026) =================
+function extractMinutesFromTimestamp(rawTime) {
+    if (!rawTime) return null;
+    const match = String(rawTime).match(/(\d{1,2})[:.](\d{2})(?:[:.]\d{2})?/);
+    if (match) {
+        const hh = parseInt(match[1], 10);
+        const mm = parseInt(match[2], 10);
+        if (hh >= 0 && hh < 24 && mm >= 0 && mm < 60) {
+            return hh * 60 + mm;
+        }
+    }
+    const parsed = new Date(rawTime);
+    if (!isNaN(parsed.getTime())) {
+        return parsed.getHours() * 60 + parsed.getMinutes();
+    }
+    return null;
+}
+
+/**
+ * Untuk hari H (25 Des 2026):
+ * Jika hadir sebelum jam mulai Sesi 2 (< 09:30), maka secara logis masuk Sesi 1.
+ * Jika hadir mulai jam Sesi 2 (>= 09:30), maka masuk Sesi 2.
+ */
+function resolveActualSession(peserta) {
+    const mins = extractMinutesFromTimestamp(peserta.waktu_hadir);
+    if (mins !== null) {
+        return mins < SESI2_START_MINUTES ? "sesi1" : "sesi2";
+    }
+    const label = String(peserta.sesi || "").toLowerCase();
+    if (label.includes("2") || label.includes("siang") || label.includes("09.30") || label.includes("09:30")) {
+        return "sesi2";
+    }
+    return "sesi1";
+}
+
+function setSessionFilter(filterKey) {
+    activeSessionFilter = filterKey;
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.filter === filterKey);
+    });
+    renderAttendees();
+}
+
+function updateSessionCounts() {
+    let count1 = 0;
+    let count2 = 0;
+    attendeesData.forEach(p => {
+        if (resolveActualSession(p) === "sesi1") count1++;
+        else count2++;
+    });
+
+    const elAll = document.getElementById('count-all');
+    const el1 = document.getElementById('count-sesi1');
+    const el2 = document.getElementById('count-sesi2');
+
+    if (elAll) elAll.textContent = attendeesData.length;
+    if (el1) el1.textContent = count1;
+    if (el2) el2.textContent = count2;
+}
+
 function loadAttendees() {
     fetch(`${SCRIPT_URL}?action=list`)
         .then(r => r.json())
         .then(data => {
             if (data.status === "success") {
-                attendeesData = data.peserta;
+                attendeesData = data.peserta || [];
+                updateSessionCounts();
                 renderAttendees();
             }
         })
@@ -263,21 +407,28 @@ const seenNames = new Set();
 const PAGE_SIZE = 24;
 let visibleCount = PAGE_SIZE;
 let lastQuery = "";
+let lastFilter = "";
 
 function renderAttendees() {
     const q = document.getElementById('search-input').value.trim().toLowerCase();
 
-    if (q !== lastQuery) {
+    if (q !== lastQuery || activeSessionFilter !== lastFilter) {
         visibleCount = PAGE_SIZE;
         lastQuery = q;
+        lastFilter = activeSessionFilter;
     }
 
-    const filtered = attendeesData.filter(p => p.nama.toLowerCase().includes(q));
+    const filteredBySession = attendeesData.filter(p => {
+        if (activeSessionFilter === "all") return true;
+        return resolveActualSession(p) === activeSessionFilter;
+    });
+
+    const filtered = filteredBySession.filter(p => p.nama.toLowerCase().includes(q));
     const shown = filtered.slice(0, visibleCount);
 
-    document.getElementById('attendee-count').innerText = attendeesData.length;
+    document.getElementById('attendee-count').innerText = filteredBySession.length;
 
-    const key = JSON.stringify([q, visibleCount, shown.map(p => p.nama), filtered.length]);
+    const key = JSON.stringify([q, activeSessionFilter, visibleCount, shown.map(p => p.nama), filtered.length]);
     if (key === lastRenderKey) return;
     lastRenderKey = key;
 
@@ -285,7 +436,7 @@ function renderAttendees() {
     const empty = document.getElementById('empty-state');
     grid.innerHTML = "";
 
-    if (attendeesData.length === 0) {
+    if (filteredBySession.length === 0) {
         empty.classList.remove('hidden');
         grid.classList.add('hidden');
         return;
@@ -305,6 +456,8 @@ function renderAttendees() {
         const isNew = !seenNames.has(p.nama);
         seenNames.add(p.nama);
 
+        const actualSesi = resolveActualSession(p);
+
         const tile = document.createElement('div');
         tile.className = 'tile';
         tile.style.background = colorFor(p.nama);
@@ -319,7 +472,11 @@ function renderAttendees() {
         name.className = 'tile-name';
         name.textContent = p.nama;
 
-        tile.append(img, name);
+        const sesiTag = document.createElement('span');
+        sesiTag.className = 'tile-sesi';
+        sesiTag.textContent = actualSesi === "sesi1" ? "Sesi 1" : "Sesi 2";
+
+        tile.append(img, name, sesiTag);
         grid.appendChild(tile);
     });
 
@@ -346,4 +503,3 @@ function avatarUrl(nama) {
 }
 
 window.onload = () => showScreen('menu');
-window.showScreen = showScreen;
