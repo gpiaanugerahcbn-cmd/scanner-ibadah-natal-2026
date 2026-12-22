@@ -333,39 +333,65 @@ function confirmCheckIn() {
 }
 
 // ================= DAFTAR HADIR & LOGIKA SESI (25 DES 2026) =================
-function extractMinutesFromTimestamp(rawTime) {
+function extractTimestampParts_(rawTime) {
     if (!rawTime) return null;
-    const match = String(rawTime).match(/(\d{1,2})[:.](\d{2})(?:[:.]\d{2})?/);
-    if (match) {
-        const hh = parseInt(match[1], 10);
-        const mm = parseInt(match[2], 10);
+    const str = String(rawTime).trim();
+
+    const dateMatch = str.match(/(\d{4})-(\d{2})-(\d{2})/);
+    const dateStr = dateMatch ? `${dateMatch[1]}-${dateMatch[2]}-${dateMatch[3]}` : "";
+
+    const timeMatch = str.match(/(?:T|\s|^)(\d{1,2})[:.](\d{2})(?:[:.]\d{2})?/);
+    if (timeMatch) {
+        const hh = parseInt(timeMatch[1], 10);
+        const mm = parseInt(timeMatch[2], 10);
         if (hh >= 0 && hh < 24 && mm >= 0 && mm < 60) {
-            return hh * 60 + mm;
+            return { dateStr, minutes: hh * 60 + mm };
         }
     }
-    const parsed = new Date(rawTime);
+
+    const parsed = new Date(str);
     if (!isNaN(parsed.getTime())) {
-        return parsed.getHours() * 60 + parsed.getMinutes();
+        const yyyy = parsed.getFullYear();
+        const mm = String(parsed.getMonth() + 1).padStart(2, "0");
+        const dd = String(parsed.getDate()).padStart(2, "0");
+        return {
+            dateStr: `${yyyy}-${mm}-${dd}`,
+            minutes: parsed.getHours() * 60 + parsed.getMinutes()
+        };
     }
+
     return null;
 }
 
-/**
- * Untuk hari H (25 Des 2026):
- * Jika hadir sebelum jam mulai Sesi 2 (< 09:30), maka secara logis masuk Sesi 1.
- * Jika hadir mulai jam Sesi 2 (>= 09:30), maka masuk Sesi 2.
- */
-function resolveActualSession(peserta) {
-    const mins = extractMinutesFromTimestamp(peserta.waktu_hadir);
-    if (mins !== null) {
-        return mins < SESI2_START_MINUTES ? "sesi1" : "sesi2";
-    }
+function getRegisteredSessionBucket_(peserta) {
     const label = String(peserta.sesi || "").toLowerCase();
     if (label.includes("2") || label.includes("siang") || label.includes("09.30") || label.includes("09:30")) {
         return "sesi2";
     }
     return "sesi1";
 }
+
+/**
+ * Jika timestamp bukan di hari H (EVENT_DATE = 2026-12-25), rujuk ke sesi pendaftar (mode test pra-hari-H).
+ * Jika di hari H (2026-12-25), check-in sebelum SESI2_START_TIME masuk Sesi 1, mulai jam tersebut masuk Sesi 2.
+ */
+function resolveActualSession(peserta) {
+    const parts = extractTimestampParts_(peserta.waktu_hadir);
+
+    // Jika ada tanggal pada timestamp dan bukan hari H (2026-12-25),
+    // ikuti sesi terdaftarnya saja (jangan pakai jam tes malam/siang).
+    if (parts && parts.dateStr && parts.dateStr !== EVENT_DATE) {
+        return getRegisteredSessionBucket_(peserta);
+    }
+
+    // Pada hari H (2026-12-25), tentukan sesi aktual berdasarkan jam hadir (< SESI2_START_TIME = Sesi 1)
+    if (parts && typeof parts.minutes === "number") {
+        return parts.minutes < SESI2_START_MINUTES ? "sesi1" : "sesi2";
+    }
+
+    return getRegisteredSessionBucket_(peserta);
+}
+
 
 function setSessionFilter(filterKey) {
     activeSessionFilter = filterKey;
