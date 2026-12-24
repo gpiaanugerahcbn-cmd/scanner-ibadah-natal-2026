@@ -24,6 +24,7 @@ function parseTimeToMinutes_(hhmm) {
 }
 
 const SESI2_START_MINUTES = parseTimeToMinutes_(SESI2_START_TIME);
+let dynamicCutoffMinutes = SESI2_START_MINUTES;
 
 let html5QrCode = null;
 let scannerRunning = false;
@@ -376,20 +377,23 @@ function getRegisteredSessionBucket_(peserta) {
  * Jika di hari H (2026-12-25), check-in sebelum SESI2_START_TIME masuk Sesi 1, mulai jam tersebut masuk Sesi 2.
  */
 function resolveActualSession(peserta) {
-    const parts = extractTimestampParts_(peserta.waktu_hadir);
+    if (!peserta) return "sesi1";
+    const rawTime = peserta.waktu_hadir || peserta.waktu || "";
+    const parts = typeof extractTimestampParts_ === "function" ? extractTimestampParts_(rawTime) : null;
 
-    // Jika ada tanggal pada timestamp dan bukan hari H (2026-12-25),
-    // ikuti sesi terdaftarnya saja (jangan pakai jam tes malam/siang).
-    if (parts && parts.dateStr && parts.dateStr !== EVENT_DATE) {
-        return getRegisteredSessionBucket_(peserta);
-    }
-
-    // Pada hari H (2026-12-25), tentukan sesi aktual berdasarkan jam hadir (< SESI2_START_TIME = Sesi 1)
     if (parts && typeof parts.minutes === "number") {
-        return parts.minutes < SESI2_START_MINUTES ? "sesi1" : "sesi2";
+        const cutoff = typeof dynamicCutoffMinutes === "number" ? dynamicCutoffMinutes : SESI2_START_MINUTES;
+        return parts.minutes < cutoff ? "sesi1" : "sesi2";
     }
 
-    return getRegisteredSessionBucket_(peserta);
+    const labelDihadiri = String(peserta.sesi_dihadiri || "").toLowerCase();
+    if (labelDihadiri.includes("sesi 1") || labelDihadiri.includes("pagi")) return "sesi1";
+    if (labelDihadiri.includes("sesi 2") || labelDihadiri.includes("siang")) return "sesi2";
+
+    const label = String(peserta.sesi || "").toLowerCase();
+    return (label.includes("2") || label.includes("siang") || label.includes("09.30") || label.includes("09:30"))
+        ? "sesi2"
+        : "sesi1";
 }
 
 
@@ -420,13 +424,30 @@ function updateSessionCounts() {
 
 function loadAttendees() {
     fetch(`${SCRIPT_URL}?action=list`)
-        .then(r => r.json())
-        .then(data => {
-            if (data.status === "success") {
-                attendeesData = data.peserta || [];
-                updateSessionCounts();
-                renderAttendees();
+        .then(async r => {
+            const text = await r.text();
+            try {
+                return JSON.parse(text);
+            } catch (e) {
+                console.error("Respons action=list bukan JSON valid:", text);
+                return null;
             }
+        })
+        .then(data => {
+            if (!data || data.status !== "success") return;
+
+            // Dukungan jaga-jaga kalau field-nya 'peserta' atau 'attendees'
+            const rawList = Array.isArray(data.peserta)
+                ? data.peserta
+                : (Array.isArray(data.attendees) ? data.attendees : []);
+
+            attendeesData = rawList;
+            if (typeof data.cutoff_minutes === "number") {
+                dynamicCutoffMinutes = data.cutoff_minutes;
+            }
+
+            updateSessionCounts();
+            renderAttendees();
         })
         .catch(err => {
             console.error("Gagal memuat daftar hadir:", err);
@@ -446,7 +467,8 @@ let lastQuery = "";
 let lastFilter = "";
 
 function renderAttendees() {
-    const q = document.getElementById('search-input').value.trim().toLowerCase();
+    const searchEl = document.getElementById('search-input');
+    const q = (searchEl ? searchEl.value : "").trim().toLowerCase();
 
     if (q !== lastQuery || activeSessionFilter !== lastFilter) {
         visibleCount = PAGE_SIZE;
@@ -454,7 +476,17 @@ function renderAttendees() {
         lastFilter = activeSessionFilter;
     }
 
-    const filteredBySession = attendeesData.filter(p => {
+    const normalizedList = (Array.isArray(attendeesData) ? attendeesData : []).map(item => {
+        if (typeof item === "string") return { nama: item, sesi: "", waktu_hadir: "" };
+        return {
+            nama: String(item.nama || item.name || "").trim(),
+            sesi: item.sesi || "",
+            sesi_dihadiri: item.sesi_dihadiri || "",
+            waktu_hadir: item.waktu_hadir || item.waktu || ""
+        };
+    }).filter(p => p.nama);
+
+    const filteredBySession = normalizedList.filter(p => {
         if (activeSessionFilter === "all") return true;
         return resolveActualSession(p) === activeSessionFilter;
     });
@@ -462,14 +494,13 @@ function renderAttendees() {
     const filtered = filteredBySession.filter(p => p.nama.toLowerCase().includes(q));
     const shown = filtered.slice(0, visibleCount);
 
-    document.getElementById('attendee-count').innerText = filteredBySession.length;
-
-    const key = JSON.stringify([q, activeSessionFilter, visibleCount, shown.map(p => p.nama), filtered.length]);
-    if (key === lastRenderKey) return;
-    lastRenderKey = key;
+    const countEl = document.getElementById('attendee-count');
+    if (countEl) countEl.innerText = filteredBySession.length;
 
     const grid = document.getElementById('attendee-grid');
     const empty = document.getElementById('empty-state');
+    if (!grid || !empty) return;
+
     grid.innerHTML = "";
 
     if (filteredBySession.length === 0) {
